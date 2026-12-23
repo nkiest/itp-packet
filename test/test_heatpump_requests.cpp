@@ -236,4 +236,185 @@ TEST_F(HeatpumpRequests, UnansweredRequestTypeStaysConnected) {
   EXPECT_EQ(unit.connect_requests, 1) << "it tried to reconnect";
 }
 
+// A unit that keeps its settings, and can lose or refuse the commands that change them
+struct UnitWithSettings : ITPByteProvider {
+  std::deque<uint8_t> rx;
+  std::vector<RawPacket> settings_sets;  // Settings commands sent to it, including lost ones
+  uint8_t fan = 2;
+  uint8_t vane = 0;
+  int lose = 0;         // Settings commands still to lose
+  bool refuse = false;  // Acknowledge settings commands without acting on them
+
+  size_t available() override { return rx.size(); }
+  bool read_byte(uint8_t *data) override { return read_array(data, 1); }
+  bool read_array(uint8_t *data, size_t len) override {
+    if (rx.size() < len)
+      return false;
+    std::copy_n(rx.begin(), len, data);
+    rx.erase(rx.begin(), rx.begin() + len);
+    return true;
+  }
+  void write_array(const uint8_t *data, size_t len) override {
+    const uint8_t type = data[PACKET_HEADER_INDEX_PACKET_TYPE];
+    const uint8_t command = data[PACKET_HEADER_SIZE];
+    if (type == static_cast<uint8_t>(PacketType::SET_REQUEST) &&
+        command == static_cast<uint8_t>(SetCommand::SETTINGS)) {
+      settings_sets.emplace_back(data, len);
+      if (lose > 0) {
+        lose--;
+        return;
+      }
+      if (!refuse && (data[PACKET_HEADER_SIZE + 1] & 0x08))
+        fan = data[PACKET_HEADER_SIZE + 6];
+      if (!refuse && (data[PACKET_HEADER_SIZE + 1] & 0x10))
+        vane = data[PACKET_HEADER_SIZE + 7];
+    }
+    RawPacket response(static_cast<PacketType>(type + 0x20), 16);
+    response.set_payload_byte(0, command);
+    if (type == static_cast<uint8_t>(PacketType::GET_REQUEST) && command == static_cast<uint8_t>(GetCommand::SETTINGS))
+      response.set_payload_byte(6, fan);
+    rx.insert(rx.end(), response.get_bytes(), response.get_bytes() + response.get_length());
+  }
+};
+
+// Passes a request on to the heat pump the way Thermostat does
+Task forward(Heatpump &heatpump, ITPSystemState &state, SettingsSetRequestPacket packet) {
+  state.thermostat_changes_settings(settings_groups(packet), SETTINGS_SETTLE_MS);
+  auto request = std::make_unique<RequestContext>(packet);
+  co_await RequestAwaiter<SetResponsePacket, Heatpump>(std::move(request), heatpump);
+}
+
+struct FanReceiver : ITPPacketReceiver {
+  std::vector<uint8_t> fans;
+  void receive_packet(const SettingsGetResponsePacket &packet) override { fans.push_back(packet.get_fan()); }
+};
+
+class SettingsCommand : public itp_test::ClockTest {
+ protected:
+  void SetUp() override {
+    ClockTest::SetUp();
+    state.register_receiver(&receiver);
+    run(10000);
+    ASSERT_EQ(receiver.fans, std::vector<uint8_t>{2});
+    receiver.fans.clear();
+  }
+  void run(uint32_t duration_ms) {
+    for (uint32_t end_ms = now_ms + duration_ms; now_ms < end_ms; now_ms += 10)
+      heatpump.loop();
+  }
+  void send_fan(SettingsSetRequestPacket::FanByte fan) {
+    ASSERT_TRUE(heatpump.send_command(ClimateCommand().fan_speed(fan)));
+  }
+
+  UnitWithSettings unit;
+  ITPSystemState state;
+  FanReceiver receiver;
+  Heatpump heatpump{&unit, &state};
+};
+
+TEST_F(SettingsCommand, IsRepeatedWhenItGetsNoResponse) {
+  unit.lose = 2;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 3u);
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_3);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{SettingsSetRequestPacket::FAN_3});
+}
+
+TEST_F(SettingsCommand, ReceiversAreToldTheSettingsWhenItIsLostForGood) {
+  unit.lose = 100;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(30000);
+  EXPECT_EQ(unit.settings_sets.size(), MAX_SETTINGS_ATTEMPTS);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});  // Once, not on every update
+}
+
+TEST_F(SettingsCommand, ReceiversAreToldTheSettingsWhenItIsRefused) {
+  unit.refuse = true;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(SETTINGS_SETTLE_MS - 1000);
+  EXPECT_TRUE(receiver.fans.empty());  // The unit may still be about to act on it
+  run(20000);
+  EXPECT_EQ(unit.settings_sets.size(), 1u);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+}
+
+TEST_F(SettingsCommand, ReceiversAreNotToldAgainWhenTheReportShowsIt) {
+  send_fan(SettingsSetRequestPacket::FAN_1);  // What it's already on, so the report doesn't change
+  run(30000);
+  EXPECT_TRUE(receiver.fans.empty());
+}
+
+TEST_F(SettingsCommand, IsNotRepeatedOverANewerOne) {
+  unit.lose = 1;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(100);
+  send_fan(SettingsSetRequestPacket::FAN_2);
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 2u);
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_2);
+}
+
+TEST_F(SettingsCommand, IsNotRepeatedOverANewerOneFromTheThermostat) {
+  unit.lose = 1;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(100);
+  Task task = forward(heatpump, state, SettingsSetRequestPacket().set_fan(SettingsSetRequestPacket::FAN_2));
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 2u);
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_2);
+}
+
+TEST_F(SettingsCommand, ReceiversAreToldWhenTheThermostatRestatesTheOldSettings) {
+  for (const int lost : {1, 0}) {  // Before our command got through, and after
+    receiver.fans.clear();
+    unit.lose = lost;
+    send_fan(SettingsSetRequestPacket::FAN_3);
+    run(50);
+    Task task = forward(heatpump, state, SettingsSetRequestPacket().set_fan(SettingsSetRequestPacket::FAN_1));
+    run(30000);
+    EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_1);
+    EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+  }
+}
+
+TEST_F(SettingsCommand, AnEmptyOneIsNotRepeated) {
+  unit.lose = 100;
+  ASSERT_TRUE(heatpump.send_command(ClimateCommand()));
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 1u);
+}
+
+TEST_F(SettingsCommand, KeepsRepeatingWhatANewerOneDoesNotChange) {
+  unit.lose = 1;
+  ASSERT_TRUE(heatpump.send_command(
+      ClimateCommand().fan_speed(SettingsSetRequestPacket::FAN_3).vane(SettingsSetRequestPacket::VANE_1)));
+  run(100);
+  ASSERT_TRUE(heatpump.send_command(ClimateCommand().vane(SettingsSetRequestPacket::VANE_4)));
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 3u);
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_3);
+  EXPECT_EQ(unit.vane, SettingsSetRequestPacket::VANE_4);
+}
+
+TEST_F(SettingsCommand, ALostOneDoesNotCutShortTheWaitForAnAcknowledgedOne) {
+  unit.refuse = true;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(100);
+  unit.lose = 100;
+  ASSERT_TRUE(heatpump.send_command(ClimateCommand().vane(SettingsSetRequestPacket::VANE_4)));
+  run(SETTINGS_SETTLE_MS - 1000);
+  EXPECT_TRUE(receiver.fans.empty());
+  run(20000);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+}
+
+TEST_F(SettingsCommand, ReceiversAreToldTheSettingsWhenTheQueueIsFull) {
+  for (size_t i = 0; i < MAX_INFLIGHT_COMMANDS; i++)
+    ASSERT_TRUE(heatpump.set_remote_temperature(20.0f));
+  EXPECT_FALSE(heatpump.send_command(ClimateCommand().fan_speed(SettingsSetRequestPacket::FAN_3)));
+  run(20000);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+}
+
 }  // namespace

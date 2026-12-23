@@ -2,7 +2,7 @@
 
 namespace itp_packet {
 
-Task ClimateCommand::send(Heatpump &target) {
+SettingsSetRequestPacket ClimateCommand::to_packet() const {
   SettingsSetRequestPacket set_request_packet = SettingsSetRequestPacket();
   if (fan_speed_) {
     set_request_packet.set_fan(*fan_speed_);
@@ -23,14 +23,51 @@ Task ClimateCommand::send(Heatpump &target) {
     set_request_packet.set_horizontal_vane(*horizontal_vane_);
   }
 
-  std::unique_ptr<RequestContext> req = std::make_unique<RequestContext>(set_request_packet);
+  return set_request_packet;
+}
 
-  std::optional<SetResponsePacket> response_pkt =
-      co_await RequestAwaiter<SetResponsePacket, Heatpump>(std::move(req), target);
-
-  if (!response_pkt) {
-    ITP_LOGW(HEATPUMP_TAG, "No response from set request!");
+void ClimateCommand::drop(uint8_t groups) {
+  if (groups & SETTINGS_CLIMATE) {
+    power_.reset();
+    mode_.reset();
+    target_temperature_degC_.reset();
   }
+  if (groups & SETTINGS_FAN)
+    fan_speed_.reset();
+  if (groups & SETTINGS_VANE)
+    vane_.reset();
+  if (groups & SETTINGS_HORIZONTAL_VANE)
+    horizontal_vane_.reset();
+}
+
+// Static, with its own copy of the command: a coroutine outlives the caller's.
+Task ClimateCommand::send(ClimateCommand command, Heatpump &target) {
+  target.settings_commands_pending_++;
+  bool acknowledged = false;
+
+  for (uint8_t attempt = 1; attempt <= MAX_SETTINGS_ATTEMPTS; attempt++) {
+    const SettingsSetRequestPacket packet = command.to_packet();
+    const uint8_t groups = settings_groups(packet);
+
+    RequestAwaiter<SetResponsePacket, Heatpump> request(std::make_unique<RequestContext>(packet), target);
+    target.sys_state_.expect_settings(packet);
+    const uint32_t request_number = target.settings_requests_;
+
+    if (co_await request) {
+      acknowledged = true;
+      break;
+    }
+    ITP_LOGW(HEATPUMP_TAG, "No response from set request! (Attempt %u of %u)", (unsigned) attempt,
+             (unsigned) MAX_SETTINGS_ATTEMPTS);
+
+    // Don't let a repeat overwrite a newer request, from us or from the thermostat.
+    const uint8_t replaced = target.settings_replaced_since_(request_number, groups);
+    command.drop(replaced);
+    if (replaced == groups)
+      break;  // Nothing left to repeat
+  }
+
+  target.settings_command_finished_(acknowledged);
 }
 
 Heatpump::Heatpump(ITPByteProvider *byte_provider, ITPSystemState *sys_state)
@@ -98,7 +135,49 @@ void Heatpump::loop() {
   }
 }
 
-void Heatpump::enqueue_request(std::unique_ptr<RequestContext> req) { request_queue_.push(std::move(req)); }
+void Heatpump::enqueue_request(std::unique_ptr<RequestContext> req) {
+  const RawPacket &raw = req->request.raw_packet();
+  if (raw.get_packet_type() == static_cast<uint8_t>(PacketType::SET_REQUEST) &&
+      raw.get_command() == static_cast<uint8_t>(SetCommand::SETTINGS)) {
+    note_settings_request_(SettingsSetRequestPacket(RawPacket(raw)));
+  }
+  request_queue_.push(std::move(req));
+}
+
+void Heatpump::note_settings_request_(const SettingsSetRequestPacket &packet) {
+  settings_requests_++;
+  const uint8_t groups = settings_groups(packet);
+  for (uint8_t i = 0; i < SETTINGS_GROUP_COUNT; i++) {
+    if (groups & (1 << i))
+      last_settings_request_[i] = settings_requests_;
+  }
+}
+
+uint8_t Heatpump::settings_replaced_since_(uint32_t request_number, uint8_t groups) const {
+  uint8_t replaced = 0;
+  for (uint8_t i = 0; i < SETTINGS_GROUP_COUNT; i++) {
+    if ((groups & (1 << i)) && last_settings_request_[i] != request_number)
+      replaced |= 1 << i;
+  }
+  return replaced;
+}
+
+void Heatpump::settings_command_finished_(bool acknowledged) {
+  if (acknowledged) {
+    settings_acknowledged_ = true;
+    settings_acknowledged_millis_ = itp_millis();
+  }
+  // With more commands waiting, the last one to finish starts the check.
+  if (--settings_commands_pending_ == 0)
+    check_settings_outcome_();
+}
+
+void Heatpump::check_settings_outcome_() {
+  // An acknowledged command can still be refused (e.g. a locked setting), but may also take a moment to show up.
+  const uint32_t since_acknowledged = itp_millis() - settings_acknowledged_millis_;
+  const bool settling = settings_acknowledged_ && since_acknowledged < SETTINGS_SETTLE_MS;
+  sys_state_.check_expected_settings(settling ? SETTINGS_SETTLE_MS - since_acknowledged : 0);
+}
 
 Task Heatpump::do_connect() {
   // Send connect packet
@@ -258,10 +337,16 @@ bool Heatpump::check_command_queue_() {
 
 bool Heatpump::send_command(ClimateCommand cmd) {
   if (check_command_queue_()) {
-    command_tasks_.push_back(cmd.send(*this));
+    command_tasks_.push_back(ClimateCommand::send(cmd, *this));
     return true;
   } else {
     ITP_LOGW(HEATPUMP_TAG, "Command task queue full!");
+    // It won't be sent, but it still replaces older commands, and receivers may already show it.
+    const SettingsSetRequestPacket packet = cmd.to_packet();
+    note_settings_request_(packet);
+    sys_state_.expect_settings(packet);
+    if (settings_commands_pending_ == 0)
+      check_settings_outcome_();
     return false;
   }
 }

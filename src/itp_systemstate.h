@@ -1,5 +1,6 @@
 #pragma once
 
+#include "itp_expectedsettings.h"
 #include "itp_packetreceiver.h"
 #include <optional>
 #include <tuple>
@@ -58,11 +59,38 @@ class ITPSystemState {
   template<class PType> void cache_heatpump_packet(const PType &incoming_packet) {
     if constexpr (is_in_tuple_v<TimestampedValue<PType>, HeatpumpPacketCache>) {
       auto &latest_packet = std::get<TimestampedValue<PType>>(heatpump_packet_cache_);
-      if (latest_packet.set(incoming_packet)) {
+      bool notify = latest_packet.set(incoming_packet);
+      if constexpr (std::is_same_v<PType, SettingsGetResponsePacket>) {
+        notify |= is_unexpected_(incoming_packet);
+      }
+      if (notify) {
         send_to_receivers_(incoming_packet);
       }
     }
   }
+
+  // Receivers may show a commanded setting before the heat pump has it. If the heat pump never takes it, its next
+  // report equals the cached one and wouldn't be passed on. So remember what was commanded, and once the commands are
+  // done, pass on the next report if it shows something else.
+  void expect_settings(const SettingsSetRequestPacket &commanded) {
+    expected_settings_.add(commanded);
+    check_settings_from_.reset();  // A report requested before this command is sent says nothing about it
+  }
+
+  // The thermostat is setting something too. If that includes settings we're waiting to see, there's no telling which
+  // of the two the heat pump ends up with, so pass on the report we check whatever it shows. If our commands are
+  // already done, give this request time to take effect first.
+  void thermostat_changes_settings(uint8_t groups, uint32_t settle_ms) {
+    if (!expected_settings_.includes(groups))
+      return;
+    expected_settings_.drop(groups);
+    report_settings_anyway_ = true;
+    if (check_settings_from_)
+      check_expected_settings(settle_ms);
+  }
+
+  // Compare the first settings report from delay_ms from now with what was commanded
+  void check_expected_settings(uint32_t delay_ms) { check_settings_from_ = itp_millis() + delay_ms; }
 
   // Checks received packets and returns the latest packet of the appripriate type if it's fresh enough
   template<class PType> std::optional<PType> check_heatpump_cache(uint32_t max_age_ms = 3000) const {
@@ -126,6 +154,20 @@ class ITPSystemState {
   ITPSystemState &operator=(ITPSystemState &&) = delete;
 
  private:
+  ExpectedSettings expected_settings_;
+  bool report_settings_anyway_{false};
+  std::optional<uint32_t> check_settings_from_;  // Empty when there's nothing to check, or a command is still waiting
+
+  bool is_unexpected_(const SettingsGetResponsePacket &report) {
+    if (!check_settings_from_ || static_cast<int32_t>(itp_millis() - *check_settings_from_) < 0)
+      return false;
+    const bool unexpected = report_settings_anyway_ || !expected_settings_.matches(report);
+    report_settings_anyway_ = false;
+    expected_settings_ = ExpectedSettings();
+    check_settings_from_.reset();
+    return unexpected;
+  }
+
   TimestampedValue<bool> connected_ = TimestampedValue<bool>{false};
   std::vector<ITPPacketReceiver *> receivers_{};
 

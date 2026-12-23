@@ -41,6 +41,9 @@ class Thermostat : public ITPPacketReader {
   Task send_to_heatpump(RawPacket &raw_request_packet, ResponseModifier response_modifier = ResponseModifier{}) {
     RequestType typed_request(std::move(raw_request_packet));
     sys_state_.cache_thermostat_packet(typed_request);
+    if constexpr (std::is_same_v<RequestType, SettingsSetRequestPacket>) {
+      sys_state_.thermostat_changes_settings(settings_groups(typed_request), SETTINGS_SETTLE_MS);
+    }
     ITP_LOGD(THERMOSTAT_TAG, "Receiving from thermostat %s", typed_request.to_string().c_str());
     std::unique_ptr<RequestContext> req = std::make_unique<RequestContext>(typed_request);
 

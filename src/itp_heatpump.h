@@ -20,12 +20,21 @@ const size_t MAX_INFLIGHT_COMMANDS = 4;
 // is sent again. Deliberately high: some units never answer certain requests, and one answer resets the count.
 const uint8_t MAX_CONSECUTIVE_TIMEOUTS = 15;
 
+// Times a settings command is sent before giving up on a response.
+const uint8_t MAX_SETTINGS_ATTEMPTS = 3;
+
+// How long after an acknowledged settings command the heat pump's report is taken as the outcome.
+const uint32_t SETTINGS_SETTLE_MS = 10000;
+
 class Heatpump;
 
 class ClimateCommand {
  public:
   ClimateCommand() {};
-  Task send(Heatpump &target);
+  static Task send(ClimateCommand command, Heatpump &target);
+
+  SettingsSetRequestPacket to_packet() const;
+  void drop(uint8_t groups);  // Leave these SettingsGroups out
 
   ClimateCommand &fan_speed(SettingsSetRequestPacket::FanByte fan_speed) {
     fan_speed_ = fan_speed;
@@ -91,6 +100,8 @@ class Heatpump : public ITPPacketReader {
   bool set_zone_active(uint8_t zone, bool active = true);
 
  private:
+  friend class ClimateCommand;
+
   ITPByteProvider &byte_provider_;  // UART for Heatpump
   ITPSystemState &sys_state_;       // System cache / notifier
 
@@ -102,6 +113,17 @@ class Heatpump : public ITPPacketReader {
 
   bool connected_ = false;
   uint8_t consecutive_timeouts_ = 0;  // Requests timed out since the last response
+
+  uint8_t settings_commands_pending_ = 0;  // ClimateCommands still waiting for a response
+  bool settings_acknowledged_ = false;     // Has one ever been acknowledged?
+  uint32_t settings_acknowledged_millis_ = 0;
+  uint32_t settings_requests_ = 0;                             // Settings set requests so far, from any source
+  uint32_t last_settings_request_[SETTINGS_GROUP_COUNT] = {};  // Number of the last one for each SettingsGroup
+
+  void note_settings_request_(const SettingsSetRequestPacket &packet);
+  uint8_t settings_replaced_since_(uint32_t request_number, uint8_t groups) const;  // Returns SettingsGroups
+  void settings_command_finished_(bool acknowledged);
+  void check_settings_outcome_();
 
   bool zones_enabled_ = false;
 
