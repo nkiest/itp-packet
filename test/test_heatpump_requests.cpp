@@ -244,8 +244,24 @@ struct UnitWithSettings : ITPByteProvider {
   uint8_t vane = 0;
   int lose = 0;         // Settings commands still to lose
   bool refuse = false;  // Acknowledge settings commands without acting on them
+  uint32_t takes_ms = 0;  // From acknowledging a new fan speed to reporting it
+  uint32_t fan_from = 0;
+  uint8_t next_fan = 0;
+  int late_remote = 0;  // Remote temperatures still to answer after the library's 1000 ms timeout
+  int lose_remote = 0;  // Remote temperatures still to lose
+  std::vector<std::pair<uint32_t, RawPacket>> late;
 
-  size_t available() override { return rx.size(); }
+  size_t available() override {
+    for (auto it = late.begin(); it != late.end();) {
+      if (it->first <= itp_millis()) {
+        rx.insert(rx.end(), it->second.get_bytes(), it->second.get_bytes() + it->second.get_length());
+        it = late.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    return rx.size();
+  }
   bool read_byte(uint8_t *data) override { return read_array(data, 1); }
   bool read_array(uint8_t *data, size_t len) override {
     if (rx.size() < len)
@@ -257,6 +273,10 @@ struct UnitWithSettings : ITPByteProvider {
   void write_array(const uint8_t *data, size_t len) override {
     const uint8_t type = data[PACKET_HEADER_INDEX_PACKET_TYPE];
     const uint8_t command = data[PACKET_HEADER_SIZE];
+    if (fan_from && itp_millis() >= fan_from) {
+      fan = next_fan;
+      fan_from = 0;
+    }
     if (type == static_cast<uint8_t>(PacketType::SET_REQUEST) &&
         command == static_cast<uint8_t>(SetCommand::SETTINGS)) {
       settings_sets.emplace_back(data, len);
@@ -264,8 +284,14 @@ struct UnitWithSettings : ITPByteProvider {
         lose--;
         return;
       }
-      if (!refuse && (data[PACKET_HEADER_SIZE + 1] & 0x08))
-        fan = data[PACKET_HEADER_SIZE + 6];
+      if (!refuse && (data[PACKET_HEADER_SIZE + 1] & 0x08)) {
+        next_fan = data[PACKET_HEADER_SIZE + 6];
+        fan_from = itp_millis() + takes_ms;
+        if (!takes_ms) {
+          fan = next_fan;
+          fan_from = 0;
+        }
+      }
       if (!refuse && (data[PACKET_HEADER_SIZE + 1] & 0x10))
         vane = data[PACKET_HEADER_SIZE + 7];
     }
@@ -273,6 +299,20 @@ struct UnitWithSettings : ITPByteProvider {
     response.set_payload_byte(0, command);
     if (type == static_cast<uint8_t>(PacketType::GET_REQUEST) && command == static_cast<uint8_t>(GetCommand::SETTINGS))
       response.set_payload_byte(6, fan);
+    if (type == static_cast<uint8_t>(PacketType::SET_REQUEST)) {
+      response.set_payload_byte(0, 0);  // A set response holds a result code there, not the command
+      if (command == static_cast<uint8_t>(SetCommand::REMOTE_TEMPERATURE)) {
+        if (lose_remote > 0) {
+          lose_remote--;
+          return;
+        }
+        if (late_remote > 0) {
+          late_remote--;
+          late.emplace_back(itp_millis() + 1200, response);
+          return;
+        }
+      }
+    }
     rx.insert(rx.end(), response.get_bytes(), response.get_bytes() + response.get_length());
   }
 };
@@ -319,6 +359,56 @@ TEST_F(SettingsCommand, IsRepeatedWhenItGetsNoResponse) {
   EXPECT_EQ(unit.settings_sets.size(), 3u);
   EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_3);
   EXPECT_EQ(receiver.fans, std::vector<uint8_t>{SettingsSetRequestPacket::FAN_3});
+}
+
+TEST_F(SettingsCommand, IsRepeatedWhenOnlyALateAnswerToAnotherRequestArrives) {
+  unit.late_remote = 1;
+  unit.lose = 1;
+  ASSERT_TRUE(heatpump.set_remote_temperature(21.0f));
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 2u);
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_3);
+}
+
+TEST_F(SettingsCommand, IsRepeatedOnceMoreWhenAnotherRequestBeforeItWasLost) {
+  unit.lose_remote = 1;
+  ASSERT_TRUE(heatpump.set_remote_temperature(21.0f));
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 2u) << "the first answer could have been the lost request's";
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_3);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{SettingsSetRequestPacket::FAN_3});
+}
+
+TEST_F(SettingsCommand, IsNotRepeatedLongAfterAnotherRequestWasLost) {
+  unit.lose_remote = 1;
+  ASSERT_TRUE(heatpump.set_remote_temperature(21.0f));
+  run(LATE_SET_RESPONSE_MS + 100);
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 1u);
+}
+
+TEST_F(SettingsCommand, IsNotRepeatedAfterALateAnswerCameInBetween) {
+  unit.late_remote = 1;
+  ASSERT_TRUE(heatpump.set_remote_temperature(21.0f));
+  run(2000);  // The answer arrives with no request waiting for one
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(10000);
+  EXPECT_EQ(unit.settings_sets.size(), 1u);
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_3);
+}
+
+TEST_F(SettingsCommand, FromTheThermostatTakesTheFirstAnswer) {
+  unit.lose_remote = 1;
+  ASSERT_TRUE(heatpump.set_remote_temperature(21.0f));
+  SettingsSetRequestPacket packet;
+  packet.set_fan(SettingsSetRequestPacket::FAN_3);
+  Task relayed = forward(heatpump, state, packet);
+  run(1100);
+  EXPECT_FALSE(relayed.is_running());
+  EXPECT_EQ(unit.fan, SettingsSetRequestPacket::FAN_3);
 }
 
 TEST_F(SettingsCommand, ReceiversAreToldTheSettingsWhenItIsLostForGood) {
@@ -407,6 +497,83 @@ TEST_F(SettingsCommand, ALostOneDoesNotCutShortTheWaitForAnAcknowledgedOne) {
   EXPECT_TRUE(receiver.fans.empty());
   run(20000);
   EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+}
+
+TEST_F(SettingsCommand, RepeatingARefusedOneDoesNotPutOffTheReport) {
+  unit.refuse = true;
+  for (int i = 0; i < 3; i++) {
+    send_fan(SettingsSetRequestPacket::FAN_3);
+    run(SETTINGS_SETTLE_MS - 2000);
+  }
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+}
+
+TEST_F(SettingsCommand, RepeatingAnotherOneDoesNotPutOffTheReport) {
+  unit.refuse = true;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(500);
+  unit.refuse = false;
+  for (int i = 0; i < 4; i++) {
+    ASSERT_TRUE(heatpump.send_command(ClimateCommand().vane(SettingsSetRequestPacket::VANE_AUTO)));
+    run(SETTINGS_SETTLE_MS - 2000);
+  }
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+}
+
+TEST_F(SettingsCommand, ADifferentOneGetsItsOwnTimeToShowUp) {
+  unit.refuse = true;
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(SETTINGS_SETTLE_MS - 2000);
+  send_fan(SettingsSetRequestPacket::FAN_2);
+  run(SETTINGS_SETTLE_MS - 1000);
+  EXPECT_TRUE(receiver.fans.empty());
+  run(10000);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{2});
+}
+
+// The check planned after a command that was never acknowledged has no wait. The next one must get its own.
+TEST_F(SettingsCommand, RepeatingALostOneGetsItsOwnTimeToShowUp) {
+  unit.lose = MAX_SETTINGS_ATTEMPTS;
+  unit.takes_ms = SETTINGS_SETTLE_MS - 2000;
+  run(3000);  // Between two updates, so the next report comes after the repeat
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  while (unit.settings_sets.size() < MAX_SETTINGS_ATTEMPTS)
+    run(10);
+  run(1100);  // The last attempt times out
+  EXPECT_TRUE(receiver.fans.empty()) << "a report came in before the repeat, so this tests nothing";
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(20000);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{SettingsSetRequestPacket::FAN_3});
+}
+
+// An acknowledged command of another kind has already started a wait. That one isn't for the lost command.
+TEST_F(SettingsCommand, RepeatingALostOneGetsItsOwnTimeToShowUpAfterAnotherCommand) {
+  unit.takes_ms = SETTINGS_SETTLE_MS - 2000;
+  run(1000);
+  ASSERT_TRUE(heatpump.send_command(ClimateCommand().vane(SettingsSetRequestPacket::VANE_AUTO)));
+  run(3000);
+  unit.lose = MAX_SETTINGS_ATTEMPTS;
+  const size_t before = unit.settings_sets.size();
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  while (unit.settings_sets.size() < before + MAX_SETTINGS_ATTEMPTS)
+    run(10);
+  run(1100);  // The last attempt times out
+  EXPECT_TRUE(receiver.fans.empty()) << "a report came in before the repeat, so this tests nothing";
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(25000);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{SettingsSetRequestPacket::FAN_3});
+}
+
+TEST_F(SettingsCommand, RepeatingOneTheQueueHadNoRoomForGetsItsOwnTimeToShowUp) {
+  unit.takes_ms = SETTINGS_SETTLE_MS - 2000;
+  for (size_t i = 0; i < MAX_INFLIGHT_COMMANDS; i++)
+    ASSERT_TRUE(heatpump.set_remote_temperature(20.0f));
+  EXPECT_FALSE(heatpump.send_command(ClimateCommand().fan_speed(SettingsSetRequestPacket::FAN_3)));
+  run(500);
+  EXPECT_TRUE(receiver.fans.empty()) << "a report came in before the repeat, so this tests nothing";
+  send_fan(SettingsSetRequestPacket::FAN_3);
+  run(25000);
+  EXPECT_EQ(receiver.fans, std::vector<uint8_t>{SettingsSetRequestPacket::FAN_3});
 }
 
 TEST_F(SettingsCommand, ReceiversAreToldTheSettingsWhenTheQueueIsFull) {

@@ -90,6 +90,7 @@ struct RequestContext {
   Packet request;
   std::optional<RawPacket> raw_response;
   std::coroutine_handle<> handle;
+  bool repeated_if_unanswered = false;  // Its sender sends it again, so a wrong answer costs more than none
 
   RequestContext(Packet request) : request(request) {}
 };

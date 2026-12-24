@@ -49,7 +49,9 @@ Task ClimateCommand::send(ClimateCommand command, Heatpump &target) {
     const SettingsSetRequestPacket packet = command.to_packet();
     const uint8_t groups = settings_groups(packet);
 
-    RequestAwaiter<SetResponsePacket, Heatpump> request(std::make_unique<RequestContext>(packet), target);
+    auto context = std::make_unique<RequestContext>(packet);
+    context->repeated_if_unanswered = true;
+    RequestAwaiter<SetResponsePacket, Heatpump> request(std::move(context), target);
     target.sys_state_.expect_settings(packet);
     const uint32_t request_number = target.settings_requests_;
 
@@ -67,6 +69,8 @@ Task ClimateCommand::send(ClimateCommand command, Heatpump &target) {
       break;  // Nothing left to repeat
   }
 
+  if (!acknowledged)
+    target.sys_state_.settings_unacknowledged(settings_groups(command.to_packet()));
   target.settings_command_finished_(acknowledged);
 }
 
@@ -90,6 +94,10 @@ void Heatpump::loop() {
                "Timed out waiting for %x packet! Please check connection to heat pump as this often "
                "indicates a communication issue.",
                current_request_ctx_->request.get_packet_type());
+      const RawPacket &request = current_request_ctx_->request.raw_packet();
+      // If a response was dropped it may have been this request's own, so don't wait for another
+      if (request.get_packet_type() == static_cast<uint8_t>(PacketType::SET_REQUEST) && !dropped_set_response_)
+        unanswered_set_ = UnansweredSet{request.get_command(), packet_sent_millis_};
       current_request_ctx_->handle.resume();
       current_request_ctx_ = nullptr;
 
@@ -106,7 +114,7 @@ void Heatpump::loop() {
 
     // Otherwise, try to read a response packet
     else if (std::optional<RawPacket> pkt = check_for_packet()) {
-      if (pkt->is_response_to(current_request_ctx_->request.raw_packet())) {
+      if (pkt->is_response_to(current_request_ctx_->request.raw_packet()) && !may_answer_unanswered_set_(*pkt)) {
         // If we get the response, read it into the context and resume the awaiter
         consecutive_timeouts_ = 0;
         current_request_ctx_->raw_response = pkt;
@@ -117,6 +125,10 @@ void Heatpump::loop() {
         // response would leave every following request one response behind, so drop it and keep waiting.
         ITP_LOGW(HEATPUMP_TAG, "Discarding unexpected %x packet while waiting for response to %x packet.",
                  pkt->get_packet_type(), current_request_ctx_->request.get_packet_type());
+        if (pkt->get_packet_type() == static_cast<uint8_t>(PacketType::SET_RESPONSE)) {
+          unanswered_set_.reset();
+          dropped_set_response_ = true;
+        }
       }
     }
     // If we don't get one and haven't timed out, we'll keep waiting...
@@ -126,13 +138,34 @@ void Heatpump::loop() {
     request_queue_.pop();  // Pop empty pointer (we're holding it in current_request_ctx_ now)
 
     // The heat pump only speaks when spoken to, so anything already waiting was meant for an earlier request.
-    if (size_t discarded = discard_pending_bytes()) {
+    size_t discarded = 0;
+    while (unanswered_set_) {
+      const std::optional<RawPacket> stale = check_for_packet();
+      if (!stale)
+        break;
+      discarded += stale->get_length();
+      // The missing set response has arrived after all, so the next one is this request's own
+      if (stale->get_packet_type() == static_cast<uint8_t>(PacketType::SET_RESPONSE))
+        unanswered_set_.reset();
+    }
+    discarded += discard_pending_bytes();
+    if (discarded > 0) {
       ITP_LOGW(HEATPUMP_TAG, "Discarded %u stale byte(s) from heat pump before sending request.", (unsigned) discarded);
     }
 
+    dropped_set_response_ = false;
     write_raw_packet_(current_request_ctx_->request.raw_packet());
     packet_sent_millis_ = itp_millis();
   }
+}
+
+// A set response can be the late answer to another set request that timed out. Taking it for the answer to a command
+// that got lost would stop that one from being repeated. Taking a real answer for a late one only repeats it once more.
+bool Heatpump::may_answer_unanswered_set_(const RawPacket &response) const {
+  return response.get_packet_type() == static_cast<uint8_t>(PacketType::SET_RESPONSE) && unanswered_set_ &&
+         current_request_ctx_->repeated_if_unanswered &&
+         current_request_ctx_->request.raw_packet().get_command() != unanswered_set_->command &&
+         itp_millis() - unanswered_set_->sent_millis < LATE_SET_RESPONSE_MS;
 }
 
 void Heatpump::enqueue_request(std::unique_ptr<RequestContext> req) {
@@ -173,6 +206,9 @@ void Heatpump::settings_command_finished_(bool acknowledged) {
 }
 
 void Heatpump::check_settings_outcome_() {
+  if (sys_state_.is_settings_check_planned())
+    return;  // The last command changed nothing in what's expected
+
   // An acknowledged command can still be refused (e.g. a locked setting), but may also take a moment to show up.
   const uint32_t since_acknowledged = itp_millis() - settings_acknowledged_millis_;
   const bool settling = settings_acknowledged_ && since_acknowledged < SETTINGS_SETTLE_MS;
@@ -345,6 +381,7 @@ bool Heatpump::send_command(ClimateCommand cmd) {
     const SettingsSetRequestPacket packet = cmd.to_packet();
     note_settings_request_(packet);
     sys_state_.expect_settings(packet);
+    sys_state_.settings_unacknowledged(settings_groups(packet));
     if (settings_commands_pending_ == 0)
       check_settings_outcome_();
     return false;

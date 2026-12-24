@@ -73,8 +73,15 @@ class ITPSystemState {
   // report equals the cached one and wouldn't be passed on. So remember what was commanded, and once the commands are
   // done, pass on the next report if it shows something else.
   void expect_settings(const SettingsSetRequestPacket &commanded) {
+    const ExpectedSettings before = expected_settings_;
     expected_settings_.add(commanded);
-    check_settings_from_.reset();  // A report requested before this command is sent says nothing about it
+    // A report requested before this command is sent says nothing about it. A command that repeats what's expected
+    // already doesn't restart the wait, or a stream of them would put off the check for as long as it lasts. Unless
+    // the earlier one was never acknowledged: then this is the first the heat pump may hear of it.
+    const uint8_t groups = settings_groups(commanded);
+    if (expected_settings_ != before || (unacknowledged_groups_ & groups))
+      check_settings_from_.reset();
+    unacknowledged_groups_ &= ~groups;
   }
 
   // The thermostat is setting something too. If that includes settings we're waiting to see, there's no telling which
@@ -89,8 +96,13 @@ class ITPSystemState {
       check_expected_settings(settle_ms);
   }
 
+  bool is_settings_check_planned() const { return check_settings_from_.has_value(); }
+
   // Compare the first settings report from delay_ms from now with what was commanded
   void check_expected_settings(uint32_t delay_ms) { check_settings_from_ = itp_millis() + delay_ms; }
+
+  // A command for these SettingsGroups was given up without an answer
+  void settings_unacknowledged(uint8_t groups) { unacknowledged_groups_ |= groups; }
 
   // Checks received packets and returns the latest packet of the appripriate type if it's fresh enough
   template<class PType> std::optional<PType> check_heatpump_cache(uint32_t max_age_ms = 3000) const {
@@ -157,6 +169,7 @@ class ITPSystemState {
   ExpectedSettings expected_settings_;
   bool report_settings_anyway_{false};
   std::optional<uint32_t> check_settings_from_;  // Empty when there's nothing to check, or a command is still waiting
+  uint8_t unacknowledged_groups_{0};             // SettingsGroups whose last command got no answer
 
   bool is_unexpected_(const SettingsGetResponsePacket &report) {
     if (!check_settings_from_ || static_cast<int32_t>(itp_millis() - *check_settings_from_) < 0)

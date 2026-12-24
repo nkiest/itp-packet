@@ -63,6 +63,8 @@ class ExpectedSettings {
            ((groups & SETTINGS_HORIZONTAL_VANE) && horizontal_vane_);
   }
 
+  bool operator==(const ExpectedSettings &) const = default;
+
   bool matches(const SettingsGetResponsePacket &report) const {
     return (!power_ || *power_ == (report.get_power() != 0)) && (!mode_ || *mode_ == base_mode(report.get_mode())) &&
            (!target_temperature_ || std::fabs(*target_temperature_ - report.get_target_temp()) < 0.1f) &&

@@ -23,6 +23,9 @@ const uint8_t MAX_CONSECUTIVE_TIMEOUTS = 15;
 // Times a settings command is sent before giving up on a response.
 const uint8_t MAX_SETTINGS_ATTEMPTS = 3;
 
+// How long after sending a set request its answer may still arrive. Set responses don't say what they answer.
+const uint32_t LATE_SET_RESPONSE_MS = 5000;
+
 // How long after an acknowledged settings command the heat pump's report is taken as the outcome.
 const uint32_t SETTINGS_SETTLE_MS = 10000;
 
@@ -110,6 +113,15 @@ class Heatpump : public ITPPacketReader {
   std::unique_ptr<RequestContext> current_request_ctx_ = nullptr;  // Currently in-flight request to heatpump
   uint32_t update_completed_millis_ = 0;
   uint32_t packet_sent_millis_ = 0;
+
+  // The last set request that timed out, while its answer may still arrive
+  struct UnansweredSet {
+    uint8_t command;
+    uint32_t sent_millis;
+  };
+  std::optional<UnansweredSet> unanswered_set_ = std::nullopt;
+  bool dropped_set_response_ = false;  // Has the current request had one dropped?
+  bool may_answer_unanswered_set_(const RawPacket &response) const;
 
   bool connected_ = false;
   uint8_t consecutive_timeouts_ = 0;  // Requests timed out since the last response
