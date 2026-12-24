@@ -14,7 +14,7 @@ namespace itp_packet {
 
 static constexpr char HEATPUMP_TAG[] = "mitsubishi_itp.heatpump";
 
-const size_t MAX_INFLIGHT_COMMANDS = 4;
+const size_t MAX_INFLIGHT_COMMANDS = 8;
 
 // Requests in a row that may time out before the heat pump is treated as disconnected and the connect handshake
 // is sent again. Deliberately high: some units never answer certain requests, and one answer resets the count.
